@@ -1,3 +1,4 @@
+#include "gnc/es_ekf.hpp"
 #include "math/linalg.hpp"
 #include "math/quat.hpp"
 #include "math/rng.hpp"
@@ -5,10 +6,12 @@
 #include "physics/dynamics.hpp"
 #include "physics/environment.hpp"
 #include "physics/vehicle.hpp"
+#include "sensors/sensor_suite.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -511,6 +514,225 @@ void run_physics() {
     }
 }
 
+void run_ekf() {
+    using namespace hg;
+    std::printf("=== EKF Validation ===\n");
+
+    struct TruthSample {
+        uint64_t tick{};
+        double time{};
+        Vec3 pos_I{};
+        Vec3 vel_I{};
+        Quat q{};
+        double mass{};
+        double leg_deploy{};
+        double throttle{};
+        Vec3 dv_B{};
+        Vec3 dtheta_B{};
+        double imu_dt{};
+    };
+
+    // Deterministic 40 s descending truth trace with sinusoidal gimbal/RCS and Dryden wind.
+    Dynamics dyn;
+    dyn.env.aero_enabled = true;
+    dyn.env.mean_wind_I = Vec3{3.0, -2.0, 0.0};
+    dyn.env.turb_sigma_u = 1.5;
+    dyn.env.turb_sigma_v = 1.5;
+    dyn.env.turb_sigma_w = 0.8;
+    dyn.env.seed(555ULL);
+
+    RigidBodyState st0{};
+    st0.pos_I = Vec3{0.0, 0.0, 290.0};
+    st0.vel_I = Vec3{0.0, 0.0, -2.5};
+    st0.q = Quat::identity();
+    st0.mass = 3000.0;
+    st0.act.throttle = 0.62;
+    dyn.reset(st0);
+
+    std::vector<TruthSample> trace;
+    trace.reserve(16001);
+
+    constexpr uint64_t kTotalTicks = 80000ULL;  // 40.0 s at 0.5 ms tick
+    for (uint64_t tick = 0; tick <= kTotalTicks; ++tick) {
+        const double t = static_cast<double>(tick) * kTick;
+
+        if ((tick % 5ULL) == 0ULL) {
+            const ImuIncrements inc = (tick == 0) ? ImuIncrements{Vec3{}, Vec3{}, 0.0}
+                                                  : dyn.take_imu_increments();
+            trace.push_back(TruthSample{
+                tick,
+                t,
+                dyn.state.pos_I,
+                dyn.state.vel_I,
+                dyn.state.q,
+                dyn.state.mass,
+                dyn.state.act.leg_deploy,
+                dyn.state.act.throttle,
+                inc.dv_B,
+                inc.dtheta_B,
+                inc.dt
+            });
+        }
+        if (tick == kTotalTicks) {
+            break;
+        }
+
+        // Smooth closed-loop attitude & descent tracking for rich multi-axis excitation
+        const EulerZYX eul = euler_zyx(dyn.state.q);
+        const double pitch_ref = 0.07 * std::sin(0.6 * t);
+        const double roll_ref = 0.06 * std::cos(0.85 * t);
+        const double yaw_rate_ref = 0.15 * std::sin(0.4 * t);
+
+        // Remember k = L*T/I_t < 0: positive roll error uses positive gimbal_x to damp
+        const double err_roll = eul.roll - roll_ref;
+        const double err_pitch = eul.pitch - pitch_ref;
+        ActuatorCmd cmd{};
+        cmd.engine_on = true;
+        const double hover_th = (dyn.state.mass * dyn.env.gravity) / dyn.vehicle.thrust_max;
+        cmd.throttle = std::clamp(hover_th - 0.08 * (dyn.state.vel_I[2] + 2.5), 0.35, 0.95);
+        cmd.gimbal_x = 1.8 * err_roll + 0.9 * dyn.state.omega_B[0];
+        cmd.gimbal_y = 1.8 * err_pitch + 0.9 * dyn.state.omega_B[1];
+        cmd.rcs_torque_B = Vec3{
+            30.0 * std::sin(0.7 * t),
+            30.0 * std::cos(0.55 * t),
+            120.0 * (yaw_rate_ref - dyn.state.omega_B[2])
+        };
+
+        dyn.step(cmd, kTick);
+    }
+
+    check_true("ekf_trace_descends_into_radar_range",
+               trace.back().pos_I[2] < 210.0 && trace.back().pos_I[2] > 150.0);
+
+    // Run 50 Monte Carlo sensor seeds (100..149)
+    double total_nees_15 = 0.0;
+    double total_nees_3 = 0.0;
+    uint64_t nees_samples = 0;
+
+    double blackout_pos_sq_sum = 0.0;
+    uint64_t blackout_samples = 0;
+
+    double post_recovery_pos_sq_sum = 0.0;
+    uint64_t post_recovery_samples = 0;
+
+    double max_sym_err = 0.0;
+    double max_quat_norm_err = 0.0;
+    bool all_chol_ok = true;
+
+    for (uint64_t seed = 100ULL; seed <= 149ULL; ++seed) {
+        SensorSuite sensors;
+        sensors.reset(seed);
+
+        Rng init_rng = Rng::fork(seed, 999ULL);
+        constexpr double sig_p0 = 1.5;
+        constexpr double sig_v0 = 0.12;
+        constexpr double sig_th0 = 0.008;
+
+        const Vec3 p0 = trace[0].pos_I + Vec3{
+            init_rng.normal(0.0, sig_p0),
+            init_rng.normal(0.0, sig_p0),
+            init_rng.normal(0.0, sig_p0)
+        };
+        const Vec3 v0 = trace[0].vel_I + Vec3{
+            init_rng.normal(0.0, sig_v0),
+            init_rng.normal(0.0, sig_v0),
+            init_rng.normal(0.0, sig_v0)
+        };
+        const Vec3 th0{
+            init_rng.normal(0.0, sig_th0),
+            init_rng.normal(0.0, sig_th0),
+            init_rng.normal(0.0, sig_th0)
+        };
+        const Quat q0 = inject(trace[0].q, th0);
+
+        EsEkf ekf;
+        ekf.reset(p0, v0, q0, sig_p0, sig_v0, sig_th0);
+
+        double m_est = trace[0].mass;
+
+        for (size_t idx = 0; idx < trace.size(); ++idx) {
+            const TruthSample& tr = trace[idx];
+            const bool gps_blackout = (tr.time >= 20.0 && tr.time < 25.0);
+
+            if (idx > 0) {
+                const double th_meas = tr.throttle;
+                const double mdot = -th_meas * dyn.vehicle.thrust_max /
+                                    (dyn.vehicle.isp * dyn.vehicle.g0);
+                m_est = std::max(dyn.vehicle.dry_mass, m_est + mdot * tr.imu_dt);
+            }
+
+            const SensorFrame frame = sensors.sample(
+                tr.tick,
+                tr.time,
+                tr.pos_I,
+                tr.vel_I,
+                tr.q,
+                tr.mass,
+                tr.leg_deploy,
+                tr.throttle,
+                tr.dv_B,
+                tr.dtheta_B,
+                tr.imu_dt,
+                gps_blackout,
+                dyn.vehicle);
+
+            if (frame.imu.valid) {
+                ekf.predict(frame.imu, dyn.env.gravity);
+            }
+            if (frame.baro.valid) {
+                ekf.update_baro(frame.baro);
+            }
+            if (frame.radar.valid) {
+                ekf.update_radar(frame.radar, dyn.vehicle.z_nozzle - dyn.vehicle.z_cg(m_est));
+            }
+            if (frame.gps.valid) {
+                ekf.update_gps(frame.gps);
+            }
+
+            if ((tr.tick % 40ULL) == 0ULL) {
+                max_sym_err = std::max(max_sym_err, frobenius_norm(ekf.P - transpose(ekf.P)));
+                max_quat_norm_err = std::max(max_quat_norm_err, std::abs(ekf.q.norm() - 1.0));
+                if (!cholesky(ekf.P).ok) {
+                    all_chol_ok = false;
+                }
+
+                total_nees_15 += ekf.nees_15(
+                    tr.pos_I, tr.vel_I, tr.q,
+                    sensors.true_accel_bias, sensors.true_gyro_bias);
+                total_nees_3 += ekf.nees_pos(tr.pos_I);
+                ++nees_samples;
+
+                const double pos_err_sq = norm_sq(ekf.pos_I - tr.pos_I);
+                if (tr.time >= 20.0 && tr.time < 25.0) {
+                    blackout_pos_sq_sum += pos_err_sq;
+                    ++blackout_samples;
+                }
+                if (tr.time >= 27.0 && tr.time <= 28.0) {
+                    post_recovery_pos_sq_sum += pos_err_sq;
+                    ++post_recovery_samples;
+                }
+            }
+        }
+    }
+
+    const double avg_nees_15 = total_nees_15 / static_cast<double>(nees_samples);
+    const double avg_nees_3 = total_nees_3 / static_cast<double>(nees_samples);
+    const double blackout_rms = std::sqrt(blackout_pos_sq_sum / static_cast<double>(blackout_samples));
+    const double recovery_rms = std::sqrt(post_recovery_pos_sq_sum / static_cast<double>(post_recovery_samples));
+
+    std::printf("  50-seed ES-EKF metrics: NEES_15=%.3f, NEES_pos=%.3f, "
+                "blackout_RMS=%.3f m, recovery_2s_RMS=%.3f m\n",
+                avg_nees_15, avg_nees_3, blackout_rms, recovery_rms);
+
+    check_true("ekf_P_symmetric", max_sym_err < 1e-12);
+    check_true("ekf_P_cholesky_spd", all_chol_ok);
+    check_true("ekf_quat_unit_norm", max_quat_norm_err < 1e-12);
+    check_true("ekf_nees_15_in_bounds", avg_nees_15 >= 10.5 && avg_nees_15 <= 21.0);
+    check_true("ekf_nees_pos_in_bounds", avg_nees_3 >= 2.1 && avg_nees_3 <= 4.5);
+    check_true("ekf_blackout_rms_lt_2.5", blackout_rms < 2.5);
+    check_true("ekf_recovery_2s_rms_lt_1.5", recovery_rms < 1.5);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -523,6 +745,10 @@ int main(int argc, char** argv) {
     }
     if (mode == "physics" || mode == "all") {
         run_physics();
+        ran = true;
+    }
+    if (mode == "ekf" || mode == "all") {
+        run_ekf();
         ran = true;
     }
     if (!ran) {
