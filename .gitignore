@@ -1,0 +1,7 @@
+build/
+build.log
+*.log
+__pycache__/
+.vscode/
+.idea/
+docs/screenshots/capture_*.png
