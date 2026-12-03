@@ -1,3 +1,9 @@
+#include "gnc/flight_computer.hpp"
+
+#ifdef HG_DYNAMICS_HPP
+#error "Header isolation violation: flight_computer.hpp must never include dynamics.hpp"
+#endif
+
 #include "gnc/es_ekf.hpp"
 #include "math/linalg.hpp"
 #include "math/quat.hpp"
@@ -7,6 +13,7 @@
 #include "physics/environment.hpp"
 #include "physics/vehicle.hpp"
 #include "sensors/sensor_suite.hpp"
+#include "sim/simulation.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -733,6 +740,92 @@ void run_ekf() {
     check_true("ekf_recovery_2s_rms_lt_1.5", recovery_rms < 1.5);
 }
 
+void run_landing() {
+    using namespace hg;
+    std::printf("=== Guidance, Control & Landing Validation ===\n");
+
+    // 1. Attitude step damping (10 deg initial tilt -> < 1 deg within 2.5 s) & DARE residual < 1e-10
+    {
+        auto test_step = [](Controller& ctrl, const char* tag) {
+            Dynamics dyn;
+            dyn.env.aero_enabled = false;
+            RigidBodyState st0{};
+            st0.pos_I = Vec3{0.0, 0.0, 500.0};
+            st0.q = from_euler_zyx(0.0, 6.0 * kPi / 180.0, -3.0 * kPi / 180.0);
+            st0.mass = 2600.0;
+            st0.act.throttle = (2600.0 * dyn.env.gravity) / dyn.vehicle.thrust_max;
+            dyn.reset(st0);
+            ctrl.reset();
+
+            ActuatorCmd cmd{};
+            for (int tick = 0; tick < 8000; ++tick) {  // 4.0 s at 0.5 ms
+                if ((tick % 5) == 0) {
+                    ControllerContext ctx{};
+                    ctx.pos_est_I = dyn.state.pos_I;
+                    ctx.vel_est_I = dyn.state.vel_I;
+                    ctx.q_est = dyn.state.q;
+                    ctx.omega_est_B = dyn.state.omega_B;
+                    ctx.mass_est = dyn.state.mass;
+                    ctx.thrust_est = dyn.state.act.throttle * dyn.vehicle.thrust_max;
+                    ctx.a_cmd_I = Vec3{0.0, 0.0, dyn.env.gravity};
+                    ctx.engine_on = true;
+                    ctx.legs_deploy = false;
+                    ctx.dt = 0.0025;
+                    cmd = ctrl.compute(ctx, dyn.vehicle);
+                }
+                dyn.step(cmd, kTick);
+            }
+            const double tilt_deg = tilt_angle(dyn.state.q) * (180.0 / kPi);
+            const double rate_dps = norm(dyn.state.omega_B) * (180.0 / kPi);
+            std::printf("  %s step 4.0 s: tilt=%.3f deg, |omega|=%.3f deg/s\n",
+                        tag, tilt_deg, rate_dps);
+            check_true((std::string(tag) + "_step_damped_tilt").c_str(), tilt_deg < 1.0);
+            check_true((std::string(tag) + "_step_damped_rate").c_str(), rate_dps < 2.0);
+        };
+
+        LQRController lqr;
+        PIDController pid;
+        test_step(lqr, "LQR");
+        check_true("lqr_step_dare_residual", lqr.max_dare_residual() < 1e-10);
+        test_step(pid, "PID");
+    }
+
+    // 2. Closed-loop landing validation on Presets 1-4 with LQR
+    for (int preset = 1; preset <= 4; ++preset) {
+        const ScenarioConfig cfg = make_preset(preset);
+        LQRController lqr;
+        const SimResult res = run_simulation(cfg, lqr);
+
+        std::printf("  %s -> landed=%d t=%.2fs r=%.3fm v=%.3fm/s vz=%.3fm/s tilt=%.3fdeg legs=%.3f mode=%s\n",
+                    cfg.name.c_str(),
+                    res.landed ? 1 : 0,
+                    res.flight_time,
+                    res.radial_error,
+                    res.touchdown_speed,
+                    res.touchdown_vz,
+                    res.touchdown_tilt_deg,
+                    res.leg_deploy_at_end,
+                    guidance_mode_name(res.final_mode));
+
+        const std::string pfx = "preset_" + std::to_string(preset);
+        check_true((pfx + "_landed").c_str(), res.landed);
+        check_true((pfx + "_monotonic").c_str(), res.monotonic_phases);
+        check_true((pfx + "_legs_deployed").c_str(), res.leg_deploy_at_end > 0.99);
+        check_true((pfx + "_touchdown_mode").c_str(), res.final_mode == GuidanceMode::TOUCHDOWN);
+        check_true((pfx + "_dare_residual").c_str(), lqr.max_dare_residual() < 1e-10);
+
+        if (preset == 1) {
+            check_true("preset_1_radial_lt_0.25", res.radial_error < 0.25);
+            check_true("preset_1_speed_lt_1.2", res.touchdown_speed < 1.2);
+            check_true("preset_1_tilt_lt_2.0", res.touchdown_tilt_deg < 2.0);
+        } else {
+            check_true((pfx + "_radial_lt_2.0").c_str(), res.radial_error < 2.0);
+            check_true((pfx + "_speed_lt_1.5").c_str(), res.touchdown_speed < 1.5);
+            check_true((pfx + "_tilt_lt_5.0").c_str(), res.touchdown_tilt_deg < 5.0);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -749,6 +842,10 @@ int main(int argc, char** argv) {
     }
     if (mode == "ekf" || mode == "all") {
         run_ekf();
+        ran = true;
+    }
+    if (mode == "landing" || mode == "all") {
+        run_landing();
         ran = true;
     }
     if (!ran) {

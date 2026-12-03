@@ -1,5 +1,7 @@
 #pragma once
 
+#define HG_DYNAMICS_HPP 1
+
 #include "math/linalg.hpp"
 #include "math/quat.hpp"
 #include "physics/actuators.hpp"
