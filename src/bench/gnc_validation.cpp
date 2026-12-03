@@ -777,7 +777,7 @@ void run_landing() {
             }
             const double tilt_deg = tilt_angle(dyn.state.q) * (180.0 / kPi);
             const double rate_dps = norm(dyn.state.omega_B) * (180.0 / kPi);
-            std::printf("  %s step 4.0 s: tilt=%.3f deg, |omega|=%.3f deg/s\n",
+            std::printf("  %s attitude response (4.0 s): tilt=%.3f deg, |omega|=%.3f deg/s\n",
                         tag, tilt_deg, rate_dps);
             check_true((std::string(tag) + "_step_damped_tilt").c_str(), tilt_deg < 1.0);
             check_true((std::string(tag) + "_step_damped_rate").c_str(), rate_dps < 2.0);
