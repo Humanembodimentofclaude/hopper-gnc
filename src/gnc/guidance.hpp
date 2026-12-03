@@ -113,8 +113,11 @@ public:
         // Solve optimal t_go via golden-section search on thrust-feasible ZEM/ZEV cost
         const double a_max_veh = vp.thrust_max / std::max(mass_est, vp.dry_mass);
         const double a_min_veh = vp.throttle_min * a_max_veh;
+        const double d_xy_est = std::hypot(pos_est_I[0], pos_est_I[1]);
+        const double xy_weight =
+            (mode == GuidanceMode::FINAL_FLARE && d_xy_est > 1.5) ? 0.0 : 1.0;
         const double t_go = solve_optimal_tgo(
-            pos_est_I, vel_est_I, r_f, v_f, vp.g0, a_min_veh, 0.94 * a_max_veh);
+            pos_est_I, vel_est_I, r_f, v_f, vp.g0, a_min_veh, 0.94 * a_max_veh, xy_weight);
         out.t_go = t_go;
 
         // Vertical & lateral ZEM/ZEV (lateral leads smoothly with lower bound 2.2 s)
@@ -143,10 +146,11 @@ public:
             ay *= alpha;
         }
 
-        // Clamp lateral acceleration so commanded thrust tilt never exceeds ~22.5 deg
+        // Allow slightly higher divert authority high up while keeping low-altitude tilt conservative
         const double max_a_total = 0.98 * (vp.thrust_max / mass_est);
         az = std::min(az, max_a_total);
-        const double max_lat = std::min(0.42 * az, std::sqrt(std::max(0.0, max_a_total * max_a_total - az * az)));
+        const double lat_ratio = (h_above_pad > 30.0) ? 0.48 : 0.42;
+        const double max_lat = std::min(lat_ratio * az, std::sqrt(std::max(0.0, max_a_total * max_a_total - az * az)));
         const double lat_norm = std::hypot(ax, ay);
         if (lat_norm > max_lat && lat_norm > 1e-9) {
             const double scale = max_lat / lat_norm;
@@ -200,10 +204,15 @@ private:
         const Vec3& v_f,
         double g0,
         double a_min_veh,
-        double a_max_veh) const noexcept {
+        double a_max_veh,
+        double xy_weight) const noexcept {
         const Vec3 g_I{0.0, 0.0, -g0};
-        const Vec3 zem = r_f - (p + v * t + 0.5 * g_I * (t * t));
-        const Vec3 zev = v_f - (v + g_I * t);
+        Vec3 zem = r_f - (p + v * t + 0.5 * g_I * (t * t));
+        Vec3 zev = v_f - (v + g_I * t);
+        zem[0] *= xy_weight;
+        zem[1] *= xy_weight;
+        zev[0] *= xy_weight;
+        zev[1] *= xy_weight;
         const double t2 = t * t;
         const double t3 = t2 * t;
         const double effort =
@@ -241,7 +250,8 @@ private:
         const Vec3& v_f,
         double g0,
         double a_min_veh,
-        double a_max_veh) const noexcept {
+        double a_max_veh,
+        double xy_weight) const noexcept {
         // Bracket around constant-deceleration vertical t_go to avoid poor local shapes
         const double dz = std::max(0.1, p[2] - r_f[2]);
         const double v_sum = std::max(0.5, -(v[2] + v_f[2]));
@@ -251,11 +261,11 @@ private:
         double hi = std::min(cfg.tgo_max, std::max(2.2 * t_const, lo + 2.0));
         // Refine via coarse grid + golden section to handle non-convex barrier cleanly
         double best_t = t_const;
-        double best_c = eval_cost(best_t, p, v, r_f, v_f, g0, a_min_veh, a_max_veh);
+        double best_c = eval_cost(best_t, p, v, r_f, v_f, g0, a_min_veh, a_max_veh, xy_weight);
         constexpr int kGrid = 20;
         for (int i = 0; i <= kGrid; ++i) {
             const double t = lo + (hi - lo) * (static_cast<double>(i) / kGrid);
-            const double c = eval_cost(t, p, v, r_f, v_f, g0, a_min_veh, a_max_veh);
+            const double c = eval_cost(t, p, v, r_f, v_f, g0, a_min_veh, a_max_veh, xy_weight);
             if (c < best_c) {
                 best_c = c;
                 best_t = t;
@@ -269,8 +279,8 @@ private:
 
         double c = g_hi - kInvPhi * (g_hi - g_lo);
         double d = g_lo + kInvPhi * (g_hi - g_lo);
-        double fc = eval_cost(c, p, v, r_f, v_f, g0, a_min_veh, a_max_veh);
-        double fd = eval_cost(d, p, v, r_f, v_f, g0, a_min_veh, a_max_veh);
+        double fc = eval_cost(c, p, v, r_f, v_f, g0, a_min_veh, a_max_veh, xy_weight);
+        double fd = eval_cost(d, p, v, r_f, v_f, g0, a_min_veh, a_max_veh, xy_weight);
 
         for (int i = 0; i < 20; ++i) {
             if (fc < fd) {
@@ -278,13 +288,13 @@ private:
                 d = c;
                 fd = fc;
                 c = g_hi - kInvPhi * (g_hi - g_lo);
-                fc = eval_cost(c, p, v, r_f, v_f, g0, a_min_veh, a_max_veh);
+                fc = eval_cost(c, p, v, r_f, v_f, g0, a_min_veh, a_max_veh, xy_weight);
             } else {
                 g_lo = c;
                 c = d;
                 fc = fd;
                 d = g_lo + kInvPhi * (g_hi - g_lo);
-                fd = eval_cost(d, p, v, r_f, v_f, g0, a_min_veh, a_max_veh);
+                fd = eval_cost(d, p, v, r_f, v_f, g0, a_min_veh, a_max_veh, xy_weight);
             }
         }
         return 0.5 * (g_lo + g_hi);

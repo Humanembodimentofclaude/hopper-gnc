@@ -209,6 +209,8 @@ public:
 
     void reset() noexcept override {
         err_int_ = Vec3{0.0, 0.0, 0.0};
+        q_sp_ = Quat::identity();
+        sp_init_ = false;
     }
 
     const char* name() const noexcept override {
@@ -220,8 +222,25 @@ public:
         cmd.engine_on = ctx.engine_on;
         cmd.legs_deploy = ctx.legs_deploy;
 
-        const Quat q_des = ctx.engine_on ? desired_attitude_from_accel(ctx.a_cmd_I) : Quat::identity();
-        const Vec3 err_B = rotation_error(q_des, ctx.q_est);
+        const Quat q_target = ctx.engine_on ? desired_attitude_from_accel(ctx.a_cmd_I) : Quat::identity();
+        if (!sp_init_) {
+            q_sp_ = ctx.q_est;
+            sp_init_ = true;
+        }
+        if (ctx.engine_on) {
+            // Setpoint rate-limiter (10 deg/s) avoids saturating the 22 deg/s gimbal on guidance steps
+            const Vec3 d_sp = rotation_error(q_sp_, q_target);
+            const double d_norm = norm(d_sp);
+            const double max_step = (10.0 * kPi / 180.0) * ctx.dt;
+            if (d_norm > max_step && d_norm > 1e-12) {
+                q_sp_ = (q_sp_ * Quat::exp(d_sp * (max_step / d_norm))).normalized();
+            } else {
+                q_sp_ = q_target;
+            }
+        } else {
+            q_sp_ = Quat::identity();
+        }
+        const Vec3 err_B = rotation_error(q_sp_, ctx.q_est);
 
         // Roll axis via fixed RCS PD
         const double rcs_roll = -1200.0 * err_B[2] - 1600.0 * ctx.omega_est_B[2];
@@ -262,6 +281,8 @@ public:
 
 private:
     Vec3 err_int_{0.0, 0.0, 0.0};
+    Quat q_sp_{Quat::identity()};
+    bool sp_init_{false};
 };
 
 }  // namespace hg
